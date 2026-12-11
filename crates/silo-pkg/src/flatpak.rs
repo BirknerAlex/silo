@@ -40,7 +40,7 @@ use std::pin::Pin;
 use serde_json::json;
 
 use crate::ostree::archive;
-use crate::ostree::delta::{read_bundle, validate_ref, Body, Bundle};
+use crate::ostree::delta::{is_appstream_kind, read_bundle, validate_ref, Body, Bundle};
 use crate::ostree::object::{Checksum, Commit, ObjType};
 use crate::ostree::summary::{
     render_commit_signatures, render_config, render_signature_file, render_summary, SummaryRef,
@@ -90,19 +90,36 @@ pub fn commitmeta_key(repo: &str, channel: &str, checksum: &Checksum) -> String 
     )
 }
 
-/// `app/org.example.Hello/x86_64/stable` as the row fields.
+/// The branch an AppStream ref is stored under. The ref itself has none
+/// (`appstream2/x86_64`), but a row needs one and a constant keeps it one
+/// row per arch: a new catalogue commit replaces the previous one.
+pub const APPSTREAM_BRANCH: &str = "current";
+
+/// `app/org.example.Hello/x86_64/stable` as the row fields. An AppStream
+/// ref, `appstream2/x86_64`, has the kind as its name and
+/// [`APPSTREAM_BRANCH`] as its branch.
 pub fn split_ref(reference: &str) -> Result<(String, String, String), ParseError> {
     validate_ref(reference).map_err(|e| ParseError::invalid(e.to_string()))?;
     let parts: Vec<&str> = reference.split('/').collect();
-    Ok((
-        format!("{}/{}", parts[0], parts[1]),
-        parts[2].to_string(),
-        parts[3].to_string(),
-    ))
+    Ok(match parts.as_slice() {
+        [kind, arch] => (
+            (*kind).to_string(),
+            (*arch).to_string(),
+            APPSTREAM_BRANCH.to_string(),
+        ),
+        _ => (
+            format!("{}/{}", parts[0], parts[1]),
+            parts[2].to_string(),
+            parts[3].to_string(),
+        ),
+    })
 }
 
 /// The row's fields as a ref name again.
 pub fn join_ref(name: &str, arch: &str, branch: &str) -> String {
+    if is_appstream_kind(name) {
+        return format!("{name}/{arch}");
+    }
     format!("{name}/{arch}/{branch}")
 }
 
@@ -411,7 +428,11 @@ pub fn render_flatpakref(
     runtime_repo: Option<&str>,
 ) -> Result<String, ParseError> {
     let (name, _arch, branch) = split_ref(reference)?;
-    let (kind, id) = name.split_once('/').expect("split_ref joins kind and id");
+    let Some((kind, id)) = name.split_once('/') else {
+        return Err(ParseError::invalid(format!(
+            "{reference:?} is neither an app nor a runtime"
+        )));
+    };
     let mut out = String::from("[Flatpak Ref]\n");
     out.push_str(&format!("Title={}\n", keyfile_value(title)));
     out.push_str(&format!("Name={id}\n"));
@@ -685,6 +706,41 @@ mod tests {
             "runtime/org.example.Platform/aarch64/24.08"
         );
         assert!(split_ref("app/../x/y").is_err());
+    }
+
+    #[test]
+    fn only_apps_and_runtimes_have_a_flatpakref() {
+        for reference in ["appstream/x86_64", "appstream2/aarch64"] {
+            let err = render_flatpakref("Title", reference, "http://silo/r/c/ostree", None, None)
+                .unwrap_err();
+            assert!(err.to_string().contains("neither an app nor a runtime"));
+        }
+    }
+
+    #[test]
+    fn a_row_is_identified_by_the_ref_it_was_published_as() {
+        let bundle = read_bundle(HELLO).unwrap();
+        for reference in [
+            "app/org.example.Hello/x86_64/stable",
+            "runtime/org.example.Platform/aarch64/24.08",
+            "appstream/x86_64",
+            "appstream2/aarch64",
+        ] {
+            let pkg =
+                ref_package(reference, bundle.commit_checksum, &bundle.commit, vec![]).unwrap();
+            assert_eq!(pkg.nevra(), reference);
+        }
+    }
+
+    #[test]
+    fn appstream_refs_split_into_row_fields_and_back() {
+        for reference in ["appstream/x86_64", "appstream2/aarch64"] {
+            let (name, arch, branch) = split_ref(reference).unwrap();
+            assert_eq!(branch, APPSTREAM_BRANCH);
+            assert_eq!(join_ref(&name, &arch, &branch), reference);
+        }
+        let (name, arch, _) = split_ref("appstream2/x86_64").unwrap();
+        assert_eq!((name.as_str(), arch.as_str()), ("appstream2", "x86_64"));
     }
 
     #[test]

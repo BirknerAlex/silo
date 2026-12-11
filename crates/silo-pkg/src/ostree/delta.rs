@@ -188,31 +188,52 @@ fn inline_key(meta: &View<'_>, index: usize) -> Result<String> {
     found.ok_or_else(|| Error(format!("bundle part {index} is missing")))
 }
 
-/// Accepts `app/<id>/<arch>/<branch>` and `runtime/<id>/<arch>/<branch>`.
+/// Accepts `app/<id>/<arch>/<branch>`, `runtime/<id>/<arch>/<branch>` and
+/// the AppStream refs `appstream/<arch>` and `appstream2/<arch>`.
 ///
 /// The ref names a path in the served tree and a row in the database, so
 /// each component is held to a conservative alphabet.
 pub fn validate_ref(reference: &str) -> Result<()> {
     let parts: Vec<&str> = reference.split('/').collect();
-    let [kind, id, arch, branch] = parts.as_slice() else {
-        return Err(Error(format!("{reference:?} is not a flatpak ref")));
-    };
-    if *kind != "app" && *kind != "runtime" {
-        return Err(Error(format!(
-            "{reference:?} is neither an app nor a runtime"
-        )));
-    }
-    for (what, part) in [("id", id), ("arch", arch), ("branch", branch)] {
-        let ok = !part.is_empty()
-            && !part.starts_with('.')
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'));
-        if !ok {
-            return Err(Error(format!("invalid {what} {part:?} in ref")));
+    match parts.as_slice() {
+        [kind, id, arch, branch] => {
+            if *kind != "app" && *kind != "runtime" {
+                return Err(Error(format!(
+                    "{reference:?} is neither an app nor a runtime"
+                )));
+            }
+            for (what, part) in [("id", id), ("arch", arch), ("branch", branch)] {
+                check_ref_part(what, part)?;
+            }
         }
+        [kind, arch] if is_appstream_kind(kind) => check_ref_part("arch", arch)?,
+        _ => return Err(Error(format!("{reference:?} is not a flatpak ref"))),
     }
     Ok(())
+}
+
+/// The kinds of ref that carry a remote's AppStream catalogue, the data
+/// software centres and `flatpak search` read. `flatpak build-update-repo`
+/// writes them as `appstream/<arch>` (the old format) and
+/// `appstream2/<arch>`; they have no id and no branch.
+pub const APPSTREAM_KINDS: [&str; 2] = ["appstream", "appstream2"];
+
+/// Whether `kind` is the first segment of an AppStream ref.
+pub fn is_appstream_kind(kind: &str) -> bool {
+    APPSTREAM_KINDS.contains(&kind)
+}
+
+fn check_ref_part(what: &str, part: &str) -> Result<()> {
+    let ok = !part.is_empty()
+        && !part.starts_with('.')
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'));
+    if ok {
+        Ok(())
+    } else {
+        Err(Error(format!("invalid {what} {part:?} in ref")))
+    }
 }
 
 /// A commit that binds itself to refs may only be published as one of
@@ -586,9 +607,24 @@ mod tests {
             "app/org.example.Hello/x86_64/sta ble",
             "app/org.example.Hello/x86_64/.hidden",
             "app/org.example.Hello/x86_64/stable/extra",
+            "appstream",
+            "appstream/",
+            "appstream3/x86_64",
+            "appstream/x86 64",
+            "appstream/.hidden",
+            "appstream2/../x86_64",
+            "appstream/x86_64/stable",
+            "appstream/org.example.Hello/x86_64",
         ] {
             assert!(validate_ref(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn appstream_refs_are_flatpak_refs() {
+        assert!(validate_ref("appstream/x86_64").is_ok());
+        assert!(validate_ref("appstream2/x86_64").is_ok());
+        assert!(validate_ref("appstream2/aarch64").is_ok());
     }
 
     #[test]

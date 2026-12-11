@@ -899,6 +899,147 @@ async fn pushed_objects_and_a_ref_update_publish_the_same_remote_a_bundle_does()
         .unwrap());
 }
 
+/// A commit over the hello bundle's tree that is bound to no ref, as the
+/// catalogue commits `flatpak build-update-repo` writes are not bound to
+/// the app refs. `subject` makes two of them differ.
+fn unbound_commit(subject: &str) -> (String, Vec<u8>) {
+    use silo_pkg::ostree::gvariant::{Ty, Value};
+    use silo_pkg::ostree::object::{metadata_checksum, Commit};
+
+    let bundle = read_bundle(HELLO).unwrap();
+    let hello = Commit::parse(&bundle.commit).unwrap();
+    let bytes = Value::Tuple(vec![
+        Value::dict(vec![]),
+        Value::Bytes(vec![]),
+        Value::Array(Ty::parse("(say)").unwrap(), vec![]),
+        Value::str(subject),
+        Value::str(""),
+        Value::U64(1_700_000_000u64.swap_bytes()),
+        Value::Bytes(hello.root_tree.0.to_vec()),
+        Value::Bytes(hello.root_meta.0.to_vec()),
+    ])
+    .encode();
+    (metadata_checksum(&bytes).hex(), bytes)
+}
+
+/// A remote carries its AppStream catalogue, `appstream/<arch>` and
+/// `appstream2/<arch>`, beside its apps: the refs are accepted, signed,
+/// served and listed in the summary, and a new catalogue commit replaces the
+/// previous one. `flatpak` reads these refs to refresh a remote's metadata.
+#[tokio::test]
+async fn appstream_refs_are_published_served_and_listed_beside_the_apps() {
+    let url = require_db!();
+    let harness = Harness::with_config(&url, signed).await;
+    let repo = unique_repo("fp-appstream");
+    let writer = harness.publisher_token(&repo).await;
+    make_public(&harness, &repo).await;
+
+    for (ty, hex, bytes) in local_objects() {
+        let resp = put_object(&harness, &repo, &writer.secret, ty, &hex, bytes).await;
+        assert!(resp.status().is_success(), "{hex}");
+    }
+    let (first, first_bytes) = unbound_commit("appstream");
+    let resp = put_object(
+        &harness,
+        &repo,
+        &writer.secret,
+        ObjType::Commit,
+        &first,
+        first_bytes,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    for reference in [REF, "appstream/x86_64", "appstream2/x86_64"] {
+        let commit = if reference == REF { COMMIT } else { &first };
+        let resp = move_ref(&harness, &repo, &writer.secret, reference, commit).await;
+        let status = resp.status();
+        let text = text_of(resp).await;
+        assert_eq!(status, StatusCode::OK, "{reference}: {text}");
+        assert!(text.contains("\"signed\":true"), "{reference}: {text}");
+    }
+
+    // The ref files are served: this is what `flatpak` asks for when it
+    // refreshes a remote's metadata.
+    for reference in ["appstream/x86_64", "appstream2/x86_64"] {
+        let resp = get(
+            &harness,
+            &format!("/{repo}/stable/ostree/refs/heads/{reference}"),
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{reference}");
+        assert_eq!(text_of(resp).await, format!("{first}\n"));
+    }
+
+    // And the summary lists them next to the app.
+    let resp = get(&harness, &format!("/{repo}/stable/ostree/summary"), None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = bytes_of(resp).await;
+    let view = View::new("(a(s(taya{sv}))a{sv})", &body).unwrap();
+    let refs = view.child(0).unwrap();
+    let names: Vec<String> = (0..refs.len().unwrap())
+        .map(|i| {
+            refs.at(i)
+                .unwrap()
+                .child(0)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec![REF, "appstream/x86_64", "appstream2/x86_64"],
+        "the summary lists its refs sorted"
+    );
+
+    // The catalogue commit is signed like any other.
+    assert!(harness
+        .state
+        .storage
+        .head(&format!(
+            "{repo}/stable/ostree/objects/{}/{}.commitmeta",
+            &first[..2],
+            &first[2..]
+        ))
+        .await
+        .unwrap());
+
+    // A new catalogue replaces the old one; it does not add a row.
+    let (second, second_bytes) = unbound_commit("appstream, updated");
+    assert_ne!(first, second);
+    put_object(
+        &harness,
+        &repo,
+        &writer.secret,
+        ObjType::Commit,
+        &second,
+        second_bytes,
+    )
+    .await;
+    let resp = move_ref(
+        &harness,
+        &repo,
+        &writer.secret,
+        "appstream2/x86_64",
+        &second,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let rows = harness
+        .db
+        .list_packages(&repo, "stable", Some(PackageFormat::Flatpak))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    let live = silo_core::ostree::live_refs(&rows);
+    assert_eq!(live["appstream2/x86_64"], second);
+    assert_eq!(live["appstream/x86_64"], first);
+    assert_eq!(live[REF], COMMIT);
+}
+
 #[tokio::test]
 async fn a_ref_cannot_move_until_every_object_under_its_commit_is_present() {
     let url = require_db!();

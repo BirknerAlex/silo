@@ -207,7 +207,8 @@ pub struct PushSummary {
 
 /// Pushes refs from `repo_dir` to `server`'s `repo`/`channel`.
 ///
-/// An empty `names` pushes every app and runtime ref under `refs/heads`.
+/// An empty `names` pushes every app, runtime and AppStream ref under
+/// `refs/heads`.
 pub async fn push(
     server: &str,
     token: &str,
@@ -222,8 +223,11 @@ pub async fn push(
     let mut refs = Vec::new();
     if names.is_empty() {
         for r in local.local_refs()? {
-            // Appstream metadata and the like are refs too, but only apps
-            // and runtimes are things a client installs.
+            // Apps and runtimes are what a client installs, and the AppStream
+            // refs are the catalogue it browses them by; without those
+            // `flatpak` fails to refresh the remote's metadata. Other refs
+            // an OSTree repository may hold (`ostree-metadata`, say) mean
+            // nothing to a Flatpak client.
             if validate_ref(&r.name).is_ok() {
                 refs.push(r);
             } else {
@@ -638,10 +642,10 @@ mod tests {
         async fn a_repository_with_nothing_to_publish_is_refused_before_any_request() {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("config"), "[core]\nmode=archive-z2\n").unwrap();
-            let heads = dir.path().join("refs/heads/appstream");
+            let heads = dir.path().join("refs/heads");
             std::fs::create_dir_all(&heads).unwrap();
             let commit = "6bff8a2710a3eb3d2124d3804230e388836e089e9e4761293f6c0d160e38151e";
-            std::fs::write(heads.join("x86_64"), format!("{commit}\n")).unwrap();
+            std::fs::write(heads.join("ostree-metadata"), format!("{commit}\n")).unwrap();
 
             let server = MockServer::start().await;
             let err = push(&server.uri(), "tok", "r", "c", dir.path(), &[])
@@ -649,7 +653,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("no app or runtime refs"), "{err}");
-            assert!(err.contains("appstream/x86_64"), "{err}");
+            assert!(err.contains("ostree-metadata"), "{err}");
             assert!(server.received_requests().await.unwrap().is_empty());
         }
 
@@ -663,12 +667,70 @@ mod tests {
                 "r",
                 "c",
                 dir.path(),
-                &["appstream/x86_64".to_string()],
+                &["ostree-metadata".to_string()],
             )
             .await
             .unwrap_err()
             .to_string();
             assert!(err.contains("flatpak ref"), "{err}");
+        }
+
+        /// A push without names takes every app, runtime and AppStream ref of
+        /// the repository and skips the refs a Flatpak client has no use for.
+        #[tokio::test]
+        async fn appstream_refs_are_pushed_with_the_apps_and_other_refs_are_not() {
+            let dir = fixture_repo("archive-z2");
+            let commit = std::fs::read_to_string(dir.path().join("refs/heads").join(REF)).unwrap();
+            let heads = dir.path().join("refs/heads");
+            for extra in ["appstream/x86_64", "appstream2/x86_64", "ostree-metadata"] {
+                let path = heads.join(extra);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, &commit).unwrap();
+            }
+
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/r/c/ostree/missing"))
+                .respond_with(missing_response(&[]))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/r/c/ostree/refs"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "signed": false })),
+                )
+                .mount(&server)
+                .await;
+
+            let summary = push(&server.uri(), "tok", "r", "c", dir.path(), &[])
+                .await
+                .unwrap();
+            let mut pushed = summary.refs.clone();
+            pushed.sort();
+            assert_eq!(
+                pushed,
+                vec![
+                    "app/org.example.Hello/x86_64/stable".to_string(),
+                    "appstream/x86_64".to_string(),
+                    "appstream2/x86_64".to_string(),
+                ]
+            );
+            assert_eq!(summary.skipped, vec!["ostree-metadata".to_string()]);
+
+            let mut moved: Vec<String> = server
+                .received_requests()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.url.path() == "/r/c/ostree/refs")
+                .map(|r| {
+                    let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+                    body["ref"].as_str().unwrap().to_string()
+                })
+                .collect();
+            moved.sort();
+            assert_eq!(moved, pushed);
         }
 
         #[tokio::test]
