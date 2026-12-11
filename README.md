@@ -45,9 +45,13 @@ The format is inferred from the file extension; pass `--format` to be
 explicit.
 
 A Flatpak channel is an OSTree remote. Besides `.flatpak` bundles, `silo
-publish-ostree` pushes the apps and runtimes of a local repository (what
-`flatpak build-export` and `flatpak-builder --repo` produce), uploading only
-the objects the server lacks:
+publish-ostree` pushes the apps, runtimes and AppStream catalogue
+(`appstream/<arch>`, `appstream2/<arch>`) of a local repository (what
+`flatpak build-export` and `flatpak-builder --repo` produce, once
+`flatpak build-update-repo` has generated the catalogue), uploading only the
+objects the server lacks. A bundle carries no catalogue, so a remote fed only
+by bundles has none, and `flatpak update` reports the missing
+`appstream2/<arch>` ref for it:
 
 ```sh
 silo publish-ostree ./repo --repo myrepo --channel apps

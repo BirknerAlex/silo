@@ -260,9 +260,7 @@ impl ParsedPackage {
             }
             PackageFormat::Apk => format!("{}-{}.{}", self.name, self.version, self.arch),
             PackageFormat::Npm => format!("{}@{}", self.name, self.version),
-            PackageFormat::Flatpak => {
-                format!("{}/{}/{}", self.name, self.arch, self.version)
-            }
+            PackageFormat::Flatpak => flatpak::join_ref(&self.name, &self.arch, &self.version),
             PackageFormat::Deb => {
                 if self.release.is_empty() {
                     format!("{}_{}_{}", self.name, self.version, self.arch)
