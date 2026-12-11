@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.1](https://github.com/BirknerAlex/silo/compare/v0.19.0...v0.19.1) (2026-12-11)
+
+
+### Bug fixes
+
+* **flatpak:** publish and serve the AppStream catalogue refs ([c2298f4](https://github.com/BirknerAlex/silo/commit/c2298f426c7fd0c17800c0dca2a0a38b9d5bb50b))
+
 ## [0.19.0](https://github.com/BirknerAlex/silo/compare/v0.18.0...v0.19.0) (2026-11-27)
 
 
